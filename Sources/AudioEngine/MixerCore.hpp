@@ -28,7 +28,16 @@ struct Clip {
     uint32_t seen=0; size_t position=0;
 };
 struct ClipControl {
-    std::atomic<uint32_t> trigger{0};
+    // Publish a last-command-wins mailbox per pad. The low bit means play;
+    // the revision distinguishes repeated triggers without queueing stale audio.
+    std::atomic<uint32_t> command{0};
+    void publish(bool play) {
+        uint32_t previous=command.load(std::memory_order_relaxed);
+        uint32_t next;
+        do { next=((previous & ~uint32_t{1})+2u)|uint32_t(play); }
+        while(!command.compare_exchange_weak(previous,next,std::memory_order_release,
+                                              std::memory_order_relaxed));
+    }
     std::atomic<float> gain{1},fade{.015};
     std::atomic<bool> loop{false},playing{false};
 };
@@ -48,7 +57,6 @@ struct MixerCore {
     Queue<Clip*,256> retiredClips;
     std::array<size_t,48> clipSizes{}; // Serial preparation queue only.
     size_t clipBytes=0;
-    std::atomic<uint32_t> stopClips{0};uint32_t seenStop=0;
     std::atomic<bool> running{false},broadcastEnabled{false};
     std::atomic<int> recordSource{0},broadcastBus{0},testBus{-1};
     std::atomic<uint64_t> overruns{0},clipping{0};
@@ -72,21 +80,22 @@ struct MixerCore {
         if(clipBytes-clipSizes[slot]+bytes>256*1024*1024)return -2;
         auto clip=std::make_unique<Clip>();clip->samples.assign(samples,samples+frames);
         for(auto& s:clip->samples){s.l=finite(s.l);s.r=finite(s.r);}
-        clip->seen=clipControls[slot].trigger.load();
+        clip->seen=clipControls[slot].command.load();
         clipBytes=clipBytes-clipSizes[slot]+bytes;clipSizes[slot]=bytes;
         delete pendingClips[slot].exchange(clip.release(),std::memory_order_acq_rel);return 0;
     }
     void unloadClip(int slot) {
         if(slot<0||slot>=48)return;
-        auto* empty=new Clip;empty->seen=clipControls[slot].trigger.load();
+        auto* empty=new Clip;empty->seen=clipControls[slot].command.load();
         clipBytes-=clipSizes[slot];clipSizes[slot]=0;
         delete pendingClips[slot].exchange(empty,std::memory_order_acq_rel);
     }
     void playClip(int slot,float gain,bool loop,float fade) {
         if(slot<0||slot>=48)return;auto& c=clipControls[slot];
         c.gain=std::clamp(finite(gain),0.f,2.f);c.loop=loop;c.fade=std::clamp(finite(fade),0.f,2.f);
-        c.trigger.fetch_add(1,std::memory_order_release);
+        c.publish(true);
     }
+    void stopAllClips() { for(auto& c:clipControls)c.publish(false); }
     void setEffects(int source,const EffectConfig& config) {
         if(source<0||source>=Sources)return;
         auto* next=new Effects(config);
@@ -97,7 +106,6 @@ struct MixerCore {
 inline void MixerCore::render() {
     for(auto& b:mixed)b.fill({});rawMic.fill({});processedMic.fill({});
     bool anySolo=false;for(auto& c:channels)anySolo|=c.solo;
-    uint32_t stop=stopClips.load(std::memory_order_relaxed);bool stopNow=stop!=seenStop;seenStop=stop;
     for(int s=0;s<Sources;++s) {
         auto& c=channels[s];sourceBuffer.fill({});
         if(c.connected)c.resampler.read(c.input,sourceBuffer.data(),Block,true);
@@ -107,9 +115,8 @@ inline void MixerCore::render() {
                 if(clips[slot])retiredClips.push(clips[slot]);clips[slot]=next;control.playing=false;
             }
             auto* clip=clips[slot];if(!clip||clip->samples.empty())continue;
-            if(stopNow)control.playing=false;
-            auto trigger=control.trigger.load(std::memory_order_acquire);
-            if(trigger!=clip->seen){clip->seen=trigger;clip->position=0;control.playing=true;}
+            auto command=control.command.load(std::memory_order_acquire);
+            if(command!=clip->seen){clip->seen=command;clip->position=0;control.playing=(command & 1u)!=0;}
             if(!control.playing)continue;
             float g=control.gain;size_t fade=size_t(control.fade*Rate);
             for(int i=0;i<Block;++i){if(clip->position>=clip->samples.size()){if(control.loop)clip->position=0;else{control.playing=false;break;}}

@@ -120,7 +120,7 @@ void NATestTone(NAEngine p,int b){static_cast<Engine*>(p)->testBus=b;}
 int NALoadClip(NAEngine p,int slot,const float* data,int frames){return frames>0?static_cast<Engine*>(p)->loadClip(slot,reinterpret_cast<const Stereo*>(data),frames):-1;}
 void NAUnloadClip(NAEngine p,int slot){static_cast<Engine*>(p)->unloadClip(slot);}
 void NAPlayClip(NAEngine p,int s,float gain,int loop,float fade){static_cast<Engine*>(p)->playClip(s,gain,loop!=0,fade);}
-void NAStopClips(NAEngine p){static_cast<Engine*>(p)->stopClips.fetch_add(1);}
+void NAStopClips(NAEngine p){static_cast<Engine*>(p)->stopAllClips();}
 int NAClipPlaying(NAEngine p,int s){if(s<0||s>=48)return 0;return static_cast<Engine*>(p)->clipControls[s].playing;}
 void NARecordSource(NAEngine p,int s){static_cast<Engine*>(p)->recordSource=std::clamp(s,0,5);}
 static int readRing(AudioRing& ring,float* out,int frames){int n=0;Stereo x;while(n<frames&&ring.pop(x)){out[2*n]=x.l;out[2*n+1]=x.r;++n;}return n;}

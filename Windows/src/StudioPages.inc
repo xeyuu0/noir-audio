@@ -111,7 +111,7 @@ void App::effects() {
 }
 
 void App::soundboard() {
-    int w=width()-28;combo({L"Page 1 · pads 1–12",L"Page 2 · pads 13–24",L"Page 3 · pads 25–36",L"Page 4 · pads 37–48"},session.clipPage,14,0,286,[this](int p){session.clipPage=p;selectedPad=p*12;save();buildPage();});button(L"Stop all · Esc",width()-184,0,170,[this]{core->stopClips++;tell("All clips stopped.");});
+    int w=width()-28;combo({L"Page 1 · pads 1–12",L"Page 2 · pads 13–24",L"Page 3 · pads 25–36",L"Page 4 · pads 37–48"},session.clipPage,14,0,286,[this](int p){session.clipPage=p;selectedPad=p*12;save();buildPage();});button(L"Stop all · Esc",width()-184,0,170,[this]{core->stopAllClips();tell("All clips stopped.");});
     int columns=4,padWidth=(w-42)/4;
     for(int p=0;p<12;++p){int slot=session.clipPage*12+p,x=14+(p%columns)*(padWidth+14),y=62+(p/columns)*126;auto&clip=session.clips[slot];auto name=clip.name.empty()?L"Import a sound":wide(clip.name);
         auto pad=button(L"0"+std::to_wstring(slot+1)+L"\n"+name,x,y,padWidth,[this,slot]{selectedPad=slot;auto c=session.clips[slot];if(c.file.empty())importClip();else if(!core->running)tell("Start audio before playing a clip.");else core->playClip(slot,c.level,c.loop,c.fade);buildPage();});

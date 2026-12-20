@@ -12,5 +12,5 @@ inline void NASetEffects(NAEngine p,int s,const float* values,const int32_t* ord
 inline int NALoadClip(NAEngine p,int s,const float* x,int n){return n>0?static_cast<Engine*>(p)->loadClip(s,reinterpret_cast<const noir::Stereo*>(x),n):-1;}
 inline void NAUnloadClip(NAEngine p,int s){static_cast<Engine*>(p)->unloadClip(s);}
 inline void NAPlayClip(NAEngine p,int s,float g,int loop,float fade){static_cast<Engine*>(p)->playClip(s,g,loop,fade);}
-inline void NAStopClips(NAEngine p){static_cast<Engine*>(p)->stopClips.fetch_add(1);}
+inline void NAStopClips(NAEngine p){static_cast<Engine*>(p)->stopAllClips();}
 inline int NAClipPlaying(NAEngine p,int s){return static_cast<Engine*>(p)->clipControls[s].playing;}

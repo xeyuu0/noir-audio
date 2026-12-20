@@ -97,6 +97,26 @@ void mixerTest(){auto e=std::make_unique<Engine>();auto& c=e->channels[0];c.conn
     auto engine=NACreate();std::vector<float> clip(4800*2,.2);NALoadClip(engine,0,clip.data(),4800);NAChannel(engine,4,0,1,0,0,0,0);NARoute(engine,4,0,1);NAPlayClip(engine,0,1,0,0);auto* actual=static_cast<Engine*>(engine);double total=0;for(int b=0;b<60;++b){actual->render();total+=energy(actual->mixed[0]);drain(*actual);}check(total>1&&!NAClipPlaying(engine,0),"Soundboard clip reaches Main and stops at its real length");
     NAPlayClip(engine,0,1,1,.01);for(int b=0;b<100;++b){actual->render();drain(*actual);}check(NAClipPlaying(engine,0),"Soundboard looping survives multiple clip boundaries");NAStopClips(engine);actual->render();check(!NAClipPlaying(engine,0),"Stop-all stops active soundboard playback");NADestroy(engine);
 }
+// A control sequence can fit entirely between two 128-frame render callbacks.
+void clipCommandOrderTest() {
+    auto e=std::make_unique<Engine>();
+    std::vector<float> samples(Block*4*2,.25f);
+    NARoute(e.get(),4,0,1);
+    for(int slot : {0,1}) NALoadClip(e.get(),slot,samples.data(),Block*4);
+    NAPlayClip(e.get(),0,1,1,0);
+    NAPlayClip(e.get(),1,1,1,0);
+    NAStopClips(e.get());
+    realtime=true;e->render();realtime=false;drain(*e);
+    check(!NAClipPlaying(e.get(),0)&&!NAClipPlaying(e.get(),1)&&energy(e->mixed[0])==0,
+          "Stop-all cancels queued plays before their first audible frame");
+
+    NAPlayClip(e.get(),0,1,1,0);
+    NAStopClips(e.get());
+    NAPlayClip(e.get(),1,1,1,0);
+    realtime=true;e->render();realtime=false;drain(*e);
+    check(!NAClipPlaying(e.get(),0)&&NAClipPlaying(e.get(),1)&&energy(e->mixed[0])>0,
+          "Only pads retriggered after stop-all play on the next callback");
+}
 void handoffTest(){auto e=std::make_unique<Engine>();e->channels[0].enabled=true;std::atomic<bool> done{false};
     std::thread control([&]{for(int i=0;i<100;++i){EffectConfig c;c.p[EQOn]=1;c.p[EQ125]=i%12;NASetEffects(e.get(),0,c.p.data(),c.order.data());std::this_thread::sleep_for(std::chrono::microseconds(100));}done=true;});
     for(int i=0;i<10000||!done;++i){realtime=true;e->render();realtime=false;drain(*e);e->collect();}control.join();check(true,"Effect replacement and deferred reclamation survive concurrent control changes");
@@ -116,4 +136,4 @@ void clipHandoffTest() {
     for(int i=0;i<5000||!done;++i){realtime=true;e->render();realtime=false;drain(*e);e->collect();}
     preparation.join();check(true,"Concurrent clip replace/remove and deferred reclamation survive active rendering");
 }
-int main(){auto start=std::chrono::steady_clock::now();ringTest();bypassTest();reverbRegression();voiceRegression();isolationRegression();eqRegression();resamplingTest();mixerTest();handoffTest();clipHandoffTest();check(realtimeAllocations==0,"No heap allocations in instrumented DSP/mixer render sections");std::printf("RESULT %d passed, %d failed; %.2f seconds\n",passed,failed,std::chrono::duration<double>(std::chrono::steady_clock::now()-start).count());return failed?1:0;}
+int main(){auto start=std::chrono::steady_clock::now();ringTest();bypassTest();reverbRegression();voiceRegression();isolationRegression();eqRegression();resamplingTest();mixerTest();clipCommandOrderTest();handoffTest();clipHandoffTest();check(realtimeAllocations==0,"No heap allocations in instrumented DSP/mixer render sections");std::printf("RESULT %d passed, %d failed; %.2f seconds\n",passed,failed,std::chrono::duration<double>(std::chrono::steady_clock::now()-start).count());return failed?1:0;}
