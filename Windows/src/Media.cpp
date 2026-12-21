@@ -1,15 +1,22 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "Media.hpp"
+#ifdef _WIN32
 #include <mfapi.h>
 #include <mfidl.h>
 #include <mfreadwrite.h>
+#endif
 #include <fstream>
 #include <chrono>
 namespace noir::win {
-Worker::Worker():thread([this]{Apartment apartment;while(true){std::function<void()> next;{std::unique_lock lock(mutex);wake.wait(lock,[&]{return quitting||!tasks.empty();});if(quitting&&tasks.empty())break;next=std::move(tasks.front());tasks.pop_front();}try{next();}catch(...){/* Every UI job reports errors before returning; do not kill a worker on shutdown. */}}}){}
+Worker::Worker():thread([this]{
+#ifdef _WIN32
+    Apartment apartment;
+#endif
+    while(true){std::function<void()> next;{std::unique_lock lock(mutex);wake.wait(lock,[&]{return quitting||!tasks.empty();});if(quitting&&tasks.empty())break;next=std::move(tasks.front());tasks.pop_front();}try{next();}catch(...){/* Every UI job reports errors before returning; do not kill a worker on shutdown. */}}}){}
 Worker::~Worker(){{std::lock_guard lock(mutex);quitting=true;}wake.notify_all();if(thread.joinable())thread.join();}
 void Worker::post(std::function<void()> fn){{std::lock_guard lock(mutex);if(quitting)return;tasks.push_back(std::move(fn));}wake.notify_one();}
 void Worker::drain(){auto p=std::make_shared<std::promise<void>>();auto wait=p->get_future();post([p]{p->set_value();});wait.get();}
+#ifdef _WIN32
 struct Foundation {Foundation(){require(MFStartup(MF_VERSION,MFSTARTUP_LITE),"Media Foundation is unavailable. Windows N needs the Media Feature Pack");}~Foundation(){MFShutdown();}};
 static Com<IMFMediaType> floatType(){Com<IMFMediaType> t;require(MFCreateMediaType(t.put()),"Create audio format");require(t->SetGUID(MF_MT_MAJOR_TYPE,MFMediaType_Audio),"Set audio type");require(t->SetGUID(MF_MT_SUBTYPE,MFAudioFormat_Float),"Set floating point audio");t->SetUINT32(MF_MT_AUDIO_NUM_CHANNELS,2);t->SetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND,48000);t->SetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE,32);t->SetUINT32(MF_MT_AUDIO_BLOCK_ALIGNMENT,8);t->SetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND,384000);return t;}
 std::vector<Stereo> decodeAudio(const std::filesystem::path& path){
@@ -25,6 +32,7 @@ void exportAAC(const std::filesystem::path& source,const std::filesystem::path& 
 }
 void atomicText(const std::filesystem::path& path,const std::string& text){auto tmp=path.parent_path()/(L"NOIR_"+guidName()+L".tmp");Handle h(CreateFileW(tmp.c_str(),GENERIC_WRITE,0,nullptr,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,nullptr));if(!h)throw std::runtime_error("Could not create session file");DWORD written=0;if(!WriteFile(h.get(),text.data(),DWORD(text.size()),&written,nullptr)||written!=text.size()||!FlushFileBuffers(h.get())){h.reset();DeleteFileW(tmp.c_str());throw std::runtime_error("Could not write session");}h.reset();if(!MoveFileExW(tmp.c_str(),path.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH)){DeleteFileW(tmp.c_str());throw std::runtime_error("Could not replace saved session");}}
 std::string readText(const std::filesystem::path& path){if(std::filesystem::file_size(path)>1024*1024)throw std::runtime_error("Session file is too large");std::ifstream in(path,std::ios::binary);if(!in)throw std::runtime_error("Could not read session");return {std::istreambuf_iterator<char>(in),std::istreambuf_iterator<char>()};}
+#endif // Windows Media Foundation and Win32 file helpers
 Recorder::Recorder(MixerCore&e,Worker&io):core(e),files(io),thread([this]{run();}){}
 Recorder::~Recorder(){done=true;if(thread.joinable())thread.join();files.drain();}
 void Recorder::post(std::function<void()> fn){std::lock_guard lock(mutex);commands.push_back(std::move(fn));}
@@ -34,7 +42,33 @@ std::filesystem::path Recorder::lastTake(){std::lock_guard lock(mutex);return la
 void Recorder::start(const std::filesystem::path& path){post([this,path]{if(writer)return;Stereo stale;while(core.recordRing.pop(stale)){}target=path;writer=std::make_unique<WaveFile>(path);frames=0;recording=true;setStatus("Recording stereo 48 kHz / 24-bit WAV…");});}
 void Recorder::stop(){post([this]{if(writer){size_t pending=core.recordRing.available();Stereo sample;while(pending--&&core.recordRing.pop(sample)){replay.push(sample);writer->append(&sample,1);frames++;}writer->finish();writer.reset();recording=false;{std::lock_guard lock(mutex);last=target;}setStatus("Take saved. Ready for AAC export.");}});}
 void Recorder::resetReplay(){post([this]{replay.clear();Stereo stale;while(core.recordRing.pop(stale)){};});}
-void Recorder::saveReplay(const std::filesystem::path& path,int seconds){post([this,path,seconds]{auto samples=std::make_shared<std::vector<Stereo>>(replay.snapshot(seconds));if(samples->empty())throw std::runtime_error("Start audio to fill the replay buffer first");files.post([this,path,samples]{try{WaveFile out(path);out.append(samples->data(),samples->size());out.finish();{std::lock_guard lock(mutex);last=path;}setStatus("Replay saved.");}catch(const std::exception&e){setStatus(e.what());}});});}
+void Recorder::saveReplay(const std::filesystem::path& path,int seconds){
+    post([this,path,seconds]{
+        auto samples=std::make_shared<std::vector<Stereo>>(replay.snapshot(seconds));
+        if(samples->empty())throw std::runtime_error("Start audio to fill the replay buffer first");
+        files.post([this,path,samples]{
+            try{
+                WaveFile out(path);out.append(samples->data(),samples->size());out.finish();
+                {std::lock_guard lock(mutex);last=path;}setStatus("Replay saved.");
+            }catch(const std::exception&e){setStatus(e.what());}
+        });
+        lastReplayWrite=samples;
+    });
+}
+
+std::shared_future<WaveRecoveryReport> Recorder::recoverPartials(const std::filesystem::path& directory){
+    // Schedule immediately, in the same order as the UI's start/stop commands.
+    // No new take or replay can begin during this scan. Do not wait for the
+    // file worker here: it may still be exporting a replay from an earlier command.
+    auto task=std::make_shared<std::packaged_task<WaveRecoveryReport()>>([this,directory]{
+        if(writer)throw std::runtime_error("Stop recording before recovering interrupted takes.");
+        if(!lastReplayWrite.expired())throw std::runtime_error("Wait for the replay to finish saving before recovering interrupted takes.");
+        return recoverWavPartials(directory);
+    });
+    auto result=task->get_future().share();
+    post([task]{(*task)();});
+    return result;
+}
 void Recorder::run(){auto checkpoint=std::chrono::steady_clock::now();std::array<Stereo,4096> block{};while(!done){try{std::deque<std::function<void()>> jobs;{std::lock_guard lock(mutex);jobs.swap(commands);}for(auto& job:jobs)job();size_t n=0;while(n<block.size()&&core.recordRing.pop(block[n])){replay.push(block[n]);++n;}if(writer&&n){writer->append(block.data(),n);frames+=n;}if(writer&&std::chrono::steady_clock::now()-checkpoint>std::chrono::seconds(1)){writer->checkpoint();checkpoint=std::chrono::steady_clock::now();}if(!n)std::this_thread::sleep_for(std::chrono::milliseconds(4));}
     catch(const std::exception&e){writer.reset();recording=false;setStatus(e.what());}}
     if(writer){try{Stereo v;while(core.recordRing.pop(v))writer->append(&v,1);writer->finish();}catch(const std::exception&e){setStatus(e.what());}writer.reset();}recording=false;
