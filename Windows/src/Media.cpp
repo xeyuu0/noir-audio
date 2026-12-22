@@ -52,7 +52,12 @@ void Recorder::recoverPartials(const std::filesystem::path& directory,std::funct
     });
 }
 void Recorder::resetReplay(){post([this]{replay.clear();Stereo stale;while(core.recordRing.pop(stale)){};});}
-void Recorder::saveReplay(const std::filesystem::path& path,int seconds){post([this,path,seconds]{auto samples=std::make_shared<std::vector<Stereo>>(replay.snapshot(seconds));if(samples->empty())throw std::runtime_error("Start audio to fill the replay buffer first");files.post([this,path,samples]{try{WaveFile out(path);out.append(samples->data(),samples->size());out.finish();{std::lock_guard lock(mutex);last=path;}setStatus("Replay saved.");}catch(const std::exception&e){setStatus(e.what());}});});}
+void Recorder::saveReplay(const std::filesystem::path& path,int seconds){post([this,path,seconds]{auto samples=std::make_shared<std::vector<Stereo>>(replay.snapshot(seconds));if(samples->empty()){
+        // A replay requested before the first audio callback is not a take-write failure.
+        setStatus("Start audio to fill the replay buffer first");
+        return;
+    }
+    files.post([this,path,samples]{try{WaveFile out(path);out.append(samples->data(),samples->size());out.finish();{std::lock_guard lock(mutex);last=path;}setStatus("Replay saved.");}catch(const std::exception&e){setStatus(e.what());}});});}
 void Recorder::run(){auto checkpoint=std::chrono::steady_clock::now();std::array<Stereo,4096> block{};while(!done){try{std::deque<std::function<void()>> jobs;{std::lock_guard lock(mutex);jobs.swap(commands);}for(auto& job:jobs)job();size_t n=0;while(n<block.size()&&core.recordRing.pop(block[n])){replay.push(block[n]);++n;}if(writer&&n){writer->append(block.data(),n);frames+=n;}if(writer&&std::chrono::steady_clock::now()-checkpoint>std::chrono::seconds(1)){writer->checkpoint();checkpoint=std::chrono::steady_clock::now();}if(!n)std::this_thread::sleep_for(std::chrono::milliseconds(4));}
     catch(const std::exception&e){writer.reset();recording=false;setStatus(e.what());}}
     if(writer){try{Stereo v;while(core.recordRing.pop(v))writer->append(&v,1);writer->finish();}catch(const std::exception&e){setStatus(e.what());}writer.reset();}recording=false;
