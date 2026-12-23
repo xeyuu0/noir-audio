@@ -1,0 +1,128 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#include "Media.hpp"
+#include <chrono>
+#include <fstream>
+#include <iostream>
+
+using namespace noir;
+using namespace noir::win;
+using namespace std::chrono_literals;
+namespace fs=std::filesystem;
+
+static void check(bool ok,const char* label){
+    if(!ok)throw std::runtime_error(label);
+    std::cout<<"PASS "<<label<<'\n';
+}
+static std::vector<unsigned char> bytes(const fs::path& file){
+    std::ifstream in(file,std::ios::binary);
+    return {std::istreambuf_iterator<char>(in),std::istreambuf_iterator<char>()};
+}
+// Independently encode the known integer test pattern (two different channels).
+static Stereo frame(int i){return {float(i+1)/1024.f,-float(i+3)/1024.f};}
+static bool matches(const fs::path& file,int count){
+    const auto data=bytes(file);
+    if(data.size()!=size_t(44+6*count)||read32(data.data()+4)!=36+6u*count||
+       read32(data.data()+40)!=6u*count)return false;
+    for(int i=0;i<count;++i){
+        const uint32_t lr[]={uint32_t((i+1)*8192),uint32_t(-(i+3)*8192)};
+        for(int c=0;c<2;++c)for(int b=0;b<3;++b)
+            if(data[44+i*6+c*3+b]!=uint8_t(lr[c]>>(8*b)))return false;
+    }
+    return true;
+}
+static void push(MixerCore& core,int begin,int end){
+    for(int i=begin;i<end;++i)if(!core.recordRing.push(frame(i)))throw std::runtime_error("Fixture ring overflow");
+}
+static void waitForStart(Recorder& recorder,const fs::path& path){
+    recorder.start(path);
+    auto deadline=std::chrono::steady_clock::now()+5s;
+    while(!recorder.recording&&std::chrono::steady_clock::now()<deadline)std::this_thread::sleep_for(1ms);
+    check(recorder.recording,"Fixture take opens on recorder thread");
+}
+// Hold the recorder *inside* a queued callback, so its stop can't complete by
+// accident before the test has inspected the acknowledgment. Time-limited even
+// if an assertion throws; the callback captures only owned synchronization.
+static auto holdRecorder(Recorder& recorder,const fs::path& dir){
+    auto entered=std::make_shared<std::promise<void>>(),release=std::make_shared<std::promise<void>>();
+    auto enteredResult=entered->get_future();
+    recorder.recoverPartials(dir,[entered,wait=release->get_future().share()](WaveRecoveryReport,std::string){
+        entered->set_value();(void)wait.wait_for(5s);
+    });
+    check(enteredResult.wait_for(5s)==std::future_status::ready,"Test owns recorder queue barrier");
+    return release;
+}
+
+int main(){try{
+    auto dir=fs::temp_directory_path()/("NOIR-stop-test-"+std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    if(!fs::create_directory(dir))throw std::runtime_error("Fixture directory exists");
+    struct Cleanup{fs::path dir;~Cleanup(){std::error_code ec;fs::remove_all(dir,ec);}} cleanup{dir};
+    Worker files;auto core=std::make_unique<MixerCore>();Recorder recorder(*core,files);
+    check(stopAudioAndFinalizeTake(recorder,[]{})=="Audio stopped."&&recorder.lastTake().empty(),
+          "Stopping idle audio does not announce or create a recording");
+
+    const auto pending=dir/"pending.wav";
+    recorder.start(pending);
+    check(stopAudioAndFinalizeTake(recorder,[]{})=="Audio stopped. Recording saved."&&matches(pending,0),
+          "Start immediately followed by stop processes pending start first");
+
+    const auto live=dir/"live.wav";
+    waitForStart(recorder,live);
+    push(*core,0,17);
+    std::promise<std::shared_ptr<std::promise<void>>> joinEntered;
+    std::promise<void> releaseProducer,joinFinished;
+    auto enter=joinEntered.get_future();
+    auto finish=joinFinished.get_future();
+    auto producer=std::async(std::launch::async,[&,wait=releaseProducer.get_future()]{
+        if(wait.wait_for(5s)!=std::future_status::ready)throw std::runtime_error("Producer gate timeout");
+        push(*core,17,227); // A last callback already running at requestStop().
+    });
+    auto stop=std::async(std::launch::async,[&]{
+        return stopAudioAndFinalizeTake(recorder,[&]{joinEntered.set_value(holdRecorder(recorder,dir));producer.get();joinFinished.set_value();});
+    });
+    check(enter.wait_for(5s)==std::future_status::ready&&recorder.recording&&!fs::exists(live)&&stop.wait_for(0ms)!=std::future_status::ready,
+          "Stop waits for the producer's last callback");
+    auto recorderGate=enter.get();
+    releaseProducer.set_value();
+    check(finish.wait_for(5s)==std::future_status::ready&&stop.wait_for(10ms)!=std::future_status::ready&&!fs::exists(live),
+          "Joining the producer alone does not publish a saved status");
+    recorderGate->set_value();
+    check(stop.wait_for(5s)==std::future_status::ready&&stop.get()=="Audio stopped. Recording saved."&&
+          !recorder.recording&&recorder.lastTake()==live,"Success is visible only after publishing the WAV");
+    check(matches(live,227),"Both channels of the entire in-flight tail match exact PCM24");
+
+    const auto collision=dir/"collision.wav";
+    waitForStart(recorder,collision);push(*core,0,73);
+    {std::ofstream(collision,std::ios::binary)<<"occupied";}
+    auto error=stopAudioAndFinalizeTake(recorder,[]{});
+    check(error.find("Recording could not be saved: Destination appeared")!=std::string::npos,
+          "Publication collision reports failure instead of saved");
+    check(bytes(collision)==std::vector<unsigned char>({'o','c','c','u','p','i','e','d'})&&
+          matches(dir/"collision.partial.wav",73)&&recorder.lastTake()==live&&!recorder.recording,
+          "Collision leaves destination untouched, exact PCM in the partial, and previous export target intact");
+
+    check(stopAudioAndFinalizeTake(recorder,[]{})=="Audio stopped.","An idle stop does not repeat a previously acknowledged collision");
+    const auto manual=dir/"manual.wav";
+    waitForStart(recorder,manual);
+    {std::ofstream(manual)<<"busy";}
+    (void)recorder.stop(); // Recorder button is asynchronous; detail remains on its page.
+    check(stopAudioAndFinalizeTake(recorder,[]{})=="Audio stopped."&&
+          recorder.status().find("Destination appeared")!=std::string::npos,
+          "Manual stop failure remains visible on Recorder without claiming a save on a later audio stop");
+
+    // Put a failing start and stop in the exact same batch. The following stop
+    // must report the start error and must not disappear with the failed job.
+    auto gate=holdRecorder(recorder,dir);
+    recorder.start(collision);
+    auto afterFailedStart=recorder.stop();
+    gate->set_value();
+    check(afterFailedStart.wait_for(5s)==std::future_status::ready,"Stop resolves despite an earlier command failure");
+    std::string startError;
+    try{(void)afterFailedStart.get();}catch(const std::exception& e){startError=e.what();}
+    check(startError=="Recording destination already exists","Stop reports failed start, not idle or broken promise");
+    check(stopAudioAndFinalizeTake(recorder,[]{})=="Audio stopped.","Reported start failure clears for a subsequent idle stop");
+    const auto next=dir/"after.wav";
+    waitForStart(recorder,next);push(*core,0,9);
+    check(stopAudioAndFinalizeTake(recorder,[]{})=="Audio stopped. Recording saved."&&matches(next,9),
+          "Recorder can save another take after failure");
+    return 0;
+}catch(const std::exception& e){std::cerr<<"FAIL "<<e.what()<<'\n';return 1;}}
