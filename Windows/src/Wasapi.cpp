@@ -107,7 +107,7 @@ void AudioHost::run(DeviceConfig config){
             auto output=[&](Stream& s){UINT32 padding=0;require(s.client->GetCurrentPadding(&padding),"Audio output was disconnected");UINT32 count=s.frames-std::min(padding,s.frames);if(!count)return;auto before=std::chrono::steady_clock::now();auto& ring=s.bus>=0?core.outputs[s.bus]:core.clockRing;
                 if(s.master){size_t need=s.resampler.required(count);int guard=0;while(ring.available()<need&&guard++<512)core.render();}
                 auto underruns=s.resampler.underruns.load();s.resampler.read(ring,s.scratch.data(),int(count),!s.master);outputUnderruns+=s.resampler.underruns.load()-underruns;
-                BYTE* data=nullptr;require(s.render->GetBuffer(count,&data),"Acquire output buffer");std::memset(data,0,size_t(count)*s.format.stride());if(s.bus>=0)for(UINT32 f=0;f<count;++f){auto* frame=data+size_t(f)*s.format.stride();s.format.write(frame,s.pair*2,s.scratch[f].l);if(s.pair*2+1<s.format.channels)s.format.write(frame,s.pair*2+1,s.scratch[f].r);}
+                BYTE* data=nullptr;require(s.render->GetBuffer(count,&data),"Acquire output buffer");std::memset(data,0,size_t(count)*s.format.stride());if(s.bus>=0)for(UINT32 f=0;f<count;++f){auto* frame=data+size_t(f)*s.format.stride();s.format.writeStereoPair(frame,s.pair,s.scratch[f]);}
                 require(s.render->ReleaseBuffer(count,s.bus<0?AUDCLNT_BUFFERFLAGS_SILENT:0),"Submit audio output");if(s.master){++callbacks;double used=std::chrono::duration<double>(std::chrono::steady_clock::now()-before).count()/(double(count)/s.format.rate);core.load=core.load*.95+used*.05;}};
             output(*master);for(auto& s:streams)if(s->render&&!s->master)output(*s);
         }
