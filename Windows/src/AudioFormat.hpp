@@ -25,6 +25,17 @@ struct SampleFormat {
         uint32_t u=uint32_t(q)*uint32_t(uint64_t(1)<<(bits-validBits));
         for(int j=0;j<bits/8;++j)p[j]=uint8_t(u>>(8*j));
     }
+    // The stream validates pair against its endpoint before rendering starts.
+    void writeStereoPair(uint8_t* frame,int pair,Stereo sample)const {
+        const int left=pair*2;
+        if(left+1<channels){
+            write(frame,left,sample.l);
+            write(frame,left+1,sample.r);
+        }else{
+            // Mono or an unpaired last channel: preserve centered gain and both sides.
+            write(frame,left,.5f*finite(sample.l)+.5f*finite(sample.r));
+        }
+    }
     Stereo stereo(const uint8_t* p,int pair)const {
         int l=pair*2;if(l>=channels)throw std::runtime_error("Unavailable stereo pair");
         return {read(p,l),read(p,std::min(l+1,channels-1))};
