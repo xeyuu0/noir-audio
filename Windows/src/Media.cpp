@@ -112,7 +112,7 @@ void Recorder::resetReplay(){post([this]{replay.clear();Stereo stale;while(core.
 void Recorder::saveReplay(const std::filesystem::path& path,int seconds){
     post([this,path,seconds]{
         try{
-            auto samples=std::make_shared<std::vector<Stereo>>(replay.snapshot(seconds));
+            auto samples=std::make_shared<std::vector<Stereo>>(replay.snapshot(seconds,&core.recordRing));
             if(samples->empty()){setStatus("Start audio to fill the replay buffer first");return;}
             files.post([this,path,samples]{
                 try{

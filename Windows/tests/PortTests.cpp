@@ -45,5 +45,31 @@ std::array<Stereo,1024> samples{};for(size_t i=0;i<samples.size();++i)samples[i]
 auto interrupted=folder/"interrupted.wav";{WaveFile partial(interrupted);partial.append(samples.data(),512);partial.checkpoint();}auto partial=folder/"interrupted.partial.wav";{std::ofstream trailing(partial,std::ios::binary|std::ios::app);trailing<<"x";}auto recovered=WaveFile::recover(partial);check(std::filesystem::file_size(recovered)==44+512*6&&!std::filesystem::exists(partial),"Recovery trims incomplete trailing PCM frame");
 auto wrong=folder/"wrong.partial.wav";{std::ofstream out(wrong);out<<std::string(80,'x');}rejects([&]{WaveFile::recover(wrong);},"Recovery rejects other file formats");
 Replay replay(10);for(int i=0;i<25;++i)replay.push({float(i),float(-i)});auto saved=replay.snapshot(5);check(saved.size()==10&&saved.front().l==15&&saved.back().l==24,"Replay retains chronological tail after wrap");replay.clear();check(replay.snapshot(30).empty(),"Changing record source can clear replay");
+// Pending mixer frames complete the requested tail without displacing newer
+// audio, exceeding the configured window, or consuming the active take's data.
+{
+    Replay history(5);auto pending=std::make_unique<AudioRing>();
+    for(int i=0;i<7;++i)history.push({float(i),float(-i)});
+    auto hasTail=[&](int start,int count){
+        auto snapshot=history.snapshot(5,pending.get());
+        if(snapshot.size()!=size_t(count))return false;
+        for(int i=0;i<count;++i)
+            if(snapshot[i].l!=start+i||snapshot[i].r!=-(start+i))return false;
+        return true;
+    };
+    pending->push({7,-7});pending->push({8,-8});
+    check(hasTail(4,5)&&pending->available()==2,"Replay window combines wrapped history with pending stereo");
+    for(int i=9;i<14;++i)pending->push({float(i),float(-i)});
+    check(hasTail(9,5)&&pending->available()==7,"A pending tail longer than the replay window keeps only its newest frames");
+    history.clear();
+    check(hasTail(9,5),"A first replay can be saved before its first pending frames drain");
+    Replay longHistory(Rate*6);pending->reset(); // no producer is running in this fixture
+    const int end=Rate*5+11;
+    for(int i=0;i<end-8;++i)longHistory.push({float(i),float(-i)});
+    for(int i=end-8;i<end;++i)pending->push({float(i),float(-i)});
+    const auto five=longHistory.snapshot(5,pending.get());
+    check(five.size()==size_t(Rate*5)&&five.front().l==11&&five.back().r==-(end-1)&&pending->available()==8,
+          "Five-second replay stays at exactly 240000 frames when a pending tail is appended");
+}
 std::filesystem::remove_all(folder);std::cout<<count<<" tests passed\n";return 0;
 }catch(const std::exception&e){std::cerr<<"FAIL "<<e.what()<<'\n';std::filesystem::remove_all(folder);return 1;}}

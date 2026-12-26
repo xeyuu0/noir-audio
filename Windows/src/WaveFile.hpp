@@ -88,6 +88,23 @@ public:
     explicit Replay(size_t frames=Rate*120):samples(frames){}
     void clear(){head=used=0;}
     void push(Stereo s){samples[head]=s;head=(head+1)%samples.size();used=std::min(used+1,samples.size());}
-    std::vector<Stereo> snapshot(int seconds)const{size_t n=std::min(used,size_t(std::clamp(seconds,5,120))*Rate);std::vector<Stereo> result(n);size_t first=(head+samples.size()-n)%samples.size();for(size_t i=0;i<n;++i)result[i]=samples[(first+i)%samples.size()];return result;}
+    // The recorder is the only consumer of pending. Freeze its readable prefix
+    // once; peeking leaves those frames available for the active take and the
+    // normal background drain, even as the mixer keeps publishing new ones.
+    std::vector<Stereo> snapshot(int seconds,const AudioRing* pending=nullptr)const {
+        const size_t queued=pending?pending->available():0;
+        const size_t limit=std::min(samples.size(),size_t(std::clamp(seconds,5,120))*Rate);
+        const size_t recent=std::min(queued,limit);
+        const size_t history=std::min(used,limit-recent);
+        std::vector<Stereo> result(history+recent);
+        if(history){
+            const size_t first=(head+samples.size()-history)%samples.size();
+            const size_t contiguous=std::min(history,samples.size()-first);
+            std::copy_n(samples.begin()+first,contiguous,result.begin());
+            std::copy_n(samples.begin(),history-contiguous,result.begin()+contiguous);
+        }
+        for(size_t i=0;i<recent;++i)result[history+i]=pending->peek(queued-recent+i);
+        return result;
+    }
 };
 }
