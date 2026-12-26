@@ -171,5 +171,23 @@ int main(){try{
     waitForStart(recorder,next);push(*core,0,9);
     check(stopAudioAndFinalizeTake(recorder,[]{})=="Audio stopped. Recording saved."&&matches(next,9),
           "Recorder can save another take after failure");
+    // The first packet drains to history after the gate. Put a second packet
+    // in the mixer ring immediately before Save Replay in the next job batch,
+    // so the ordinary background drain cannot hide a stale snapshot.
+    const auto ongoing=dir/"ongoing.wav",instant=dir/"instant.wav",again=dir/"again.wav";
+    recorder.resetReplay();
+    waitForStart(recorder,ongoing);
+    auto tailGate=holdRecorder(recorder,dir);
+    push(*core,0,13);
+    recorder.recoverPartials(dir,[&](WaveRecoveryReport,std::string){push(*core,13,31);});
+    recorder.saveReplay(instant,5);
+    recorder.saveReplay(again,5);
+    auto end=recorder.stop();
+    tailGate->set_value();
+    check(end.wait_for(5s)==std::future_status::ready&&end.get()==TakeStop::Saved&&matches(ongoing,31),
+          "Two rapid Save Replay requests do not consume or duplicate frames in the active take");
+    files.drain();
+    check(matches(instant,31)&&matches(again,31),
+          "Both replay WAVs include the chronological drained history and the exact pending stereo tail");
     return 0;
 }catch(const std::exception& e){std::cerr<<"FAIL "<<e.what()<<'\n';return 1;}}
