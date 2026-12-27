@@ -42,7 +42,11 @@ std::filesystem::path Recorder::lastTake(){std::lock_guard lock(mutex);return la
 void Recorder::start(const std::filesystem::path& path){
     post([this,path]{
         if(writer)return;
-        Stereo stale;while(core.recordRing.pop(stale)){}
+        // Audio already queued belongs to replay, not to the new take.
+        // Capture the boundary once: later mixer frames stay in the ring.
+        const size_t pending=core.recordRing.available();
+        Stereo sample;
+        for(size_t i=0;i<pending&&core.recordRing.pop(sample);++i)replay.push(sample);
         target=path;takeFailure=nullptr;
         try{writer=std::make_unique<WaveFile>(path);}
         catch(...){takeFailure=std::current_exception();throw;}
