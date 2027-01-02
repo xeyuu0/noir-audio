@@ -19,12 +19,12 @@ static std::vector<unsigned char> bytes(const fs::path& file){
 }
 // Independently encode the known integer test pattern (two different channels).
 static Stereo frame(int i){return {float(i+1)/1024.f,-float(i+3)/1024.f};}
-static bool matches(const fs::path& file,int count){
+static bool matches(const fs::path& file,int count,int first=0){
     const auto data=bytes(file);
     if(data.size()!=size_t(44+6*count)||read32(data.data()+4)!=36+6u*count||
        read32(data.data()+40)!=6u*count)return false;
     for(int i=0;i<count;++i){
-        const uint32_t lr[]={uint32_t((i+1)*8192),uint32_t(-(i+3)*8192)};
+        const uint32_t lr[]={uint32_t((first+i+1)*8192),uint32_t(-(first+i+3)*8192)};
         for(int c=0;c<2;++c)for(int b=0;b<3;++b)
             if(data[44+i*6+c*3+b]!=uint8_t(lr[c]>>(8*b)))return false;
     }
@@ -189,5 +189,29 @@ int main(){try{
     files.drain();
     check(matches(instant,31)&&matches(again,31),
           "Both replay WAVs include the chronological drained history and the exact pending stereo tail");
+    // Queue the producer packets and both starts together so the periodic
+    // drain cannot accidentally preserve the pre-start packet for us.
+    const auto fresh=dir/"fresh.wav",acrossStart=dir/"across-start.wav";
+    recorder.resetReplay();
+    auto startGate=holdRecorder(recorder,dir);
+    recorder.recoverPartials(dir,[&](WaveRecoveryReport,std::string){push(*core,0,7);});
+    recorder.start(ongoing); // Filename already exists: this must not erase replay, either.
+    auto refused=recorder.stop();
+    recorder.recoverPartials(dir,[&](WaveRecoveryReport,std::string){push(*core,7,13);});
+    recorder.start(fresh);
+    recorder.recoverPartials(dir,[&](WaveRecoveryReport,std::string){push(*core,13,31);});
+    auto finished=recorder.stop();
+    recorder.saveReplay(acrossStart,5);
+    auto queuedReplay=recorder.stop(); // idle command after saveReplay has queued its file job
+    startGate->set_value();
+    std::string refusal;
+    try{(void)refused.get();}catch(const std::exception& e){refusal=e.what();}
+    check(refusal=="Recording destination already exists"&&matches(ongoing,31),
+          "A refused start leaves the existing take intact");
+    check(finished.get()==TakeStop::Saved&&matches(fresh,18,13),
+          "A new take contains exactly the post-start frames and no pre-roll");
+    check(queuedReplay.get()==TakeStop::Idle,"Replay does not start another take");
+    files.drain();
+    check(matches(acrossStart,31),"Replay preserves all PCM across Start Recording without a gap");
     return 0;
 }catch(const std::exception& e){std::cerr<<"FAIL "<<e.what()<<'\n';return 1;}}
